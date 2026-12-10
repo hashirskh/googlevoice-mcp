@@ -15,7 +15,7 @@
     "build": "tsc",
     "start": "npm run build && node dist/server.js",
     "prepublishOnly": "npm run build",
-    "test": "node --test safe-send.test.mjs"
+    "test": "node --test safe-send.test.mjs browser.test.mjs composer.test.mjs server.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

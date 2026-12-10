@@ -6,8 +6,9 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import { ensureBrowser, launchLoginBrowser, closeBrowser, checkLoginStatus, REMOTE_DEBUG_PORT } from './browser.js'
-import { listSms, readConversation, sendSms, replySms, markAsRead, CHIP_SELECTOR, chipNumbers } from './actions.js'
+import { listSms, readConversation, sendSms, previewSms, replySms, markAsRead, chipNumbers } from './actions.js'
 import { number, suggestionNumber } from './safe-send.js'
+import { SELECTORS } from './selectors.js'
 
 const server = new Server(
   { name: 'googlevoice', version: '0.0.1' },
@@ -22,6 +23,19 @@ const server = new Server(
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     { name: 'gv_inspect_setup', description: 'Inspect recipient chips and composer; optionally open an empty composer or preview a number suggestion. Never sends.', inputSchema: { type: 'object' as const, properties: { open_composer: { type: 'boolean' }, preview_number: { type: 'string' } } } },
+    {
+      name: 'gv_preview_sms',
+      description: 'Verify one recipient and the complete message using the real send composer checks, then clear the preview. Never clicks Send or changes a send-stopped lock. Available with writes disabled.',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {
+          phone_number: { type: 'string', description: 'Exactly one US phone number.' },
+          text: { type: 'string', description: 'Complete message text for the no-send preview.' },
+        },
+        required: ['phone_number', 'text'],
+        additionalProperties: false,
+      },
+    },
     {
       name: 'gv_login',
       description:
@@ -155,7 +169,7 @@ async function requireLogin(): Promise<string | null> {
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
-  if (req.params.name === 'gv_send_sms') {
+  if (['gv_send_sms', 'gv_preview_sms'].includes(req.params.name)) {
     try { number(args.phone_number) } catch { return errorResult('Exactly one US phone_number string is required. Group sends are disabled.') }
     if (Object.keys(args).some(key => key !== 'phone_number' && key !== 'text')) return errorResult('Only phone_number and text are accepted.')
     if (typeof args.text !== 'string' || !args.text.trim()) return errorResult('Nonempty message text is required.')
@@ -166,19 +180,29 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
   try {
     switch (req.params.name) {
+      case 'gv_preview_sms': {
+        const loginErr = await requireLogin()
+        if (loginErr) return errorResult(loginErr)
+        await previewSms(await ensureBrowser(), args.phone_number, args.text)
+        return textResult(JSON.stringify({
+          previewVerified: true, composerCleared: true, sendClicked: false,
+          phone_number: '+' + number(args.phone_number),
+        }))
+      }
       case 'gv_inspect_setup': {
         const loginErr = await requireLogin()
         if (loginErr) return errorResult(loginErr)
         const p = await ensureBrowser()
         if (args.open_composer === true) {
-          await p.locator('[aria-label="Send new message"]').click({ timeout: 5000 })
-          await p.locator('input[placeholder="Type a name or phone number"], input[placeholder="Add recipients"]').first().waitFor({ timeout: 5000 })
+          await p.locator(SELECTORS.NEW_CONVERSATION_BUTTON).click({ timeout: 5000 })
+          await p.locator(SELECTORS.RECIPIENT_FIELDS).first().waitFor({ timeout: 5000 })
         }
         let suggestionLabel: string | null = null
         if (typeof args.preview_number === 'string') {
           number(args.preview_number)
-          const input = p.locator('input[placeholder="Type a name or phone number"]')
-          if ((await chipNumbers(p)).length || await input.inputValue() || (await p.locator('textarea[placeholder="Type a message"]').inputValue()).length) return errorResult('Preview refused: composer is not empty')
+          const input = p.locator(SELECTORS.RECIPIENT_INPUT)
+          if (await input.count() !== 1) return errorResult('Open an empty composer before previewing a suggestion, or use gv_preview_sms.')
+          if ((await chipNumbers(p)).length || await input.inputValue() || (await p.locator(SELECTORS.COMPOSE_INPUT).evaluateAll(fields => fields.some(field => (field as HTMLTextAreaElement).value.length)))) return errorResult('Preview refused: composer is not empty')
           try {
             await input.fill(args.preview_number)
             const label = p.locator('.send-to-label')
@@ -190,9 +214,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           suggestionLabel,
           normalizedSuggestion: suggestionLabel === null ? null : suggestionNumber(suggestionLabel),
           chips: await chipNumbers(p),
-          recipientValues: await p.locator('input[placeholder="Type a name or phone number"], input[placeholder="Add recipients"]').evaluateAll(els => els.map(e => (e as HTMLInputElement).value)),
-          messageLengths: await p.locator('textarea[placeholder="Type a message"], input[placeholder="Type a message"]').evaluateAll(els => els.map(e => (e as HTMLInputElement).value.length)),
-          sendDisabled: await p.locator('button[aria-label="Send message"]').isDisabled({ timeout: 1000 }).catch(() => null),
+          recipientValues: await p.locator(SELECTORS.RECIPIENT_FIELDS).evaluateAll(els => els.map(e => (e as HTMLInputElement).value)),
+          messageLengths: await p.locator(SELECTORS.COMPOSE_INPUT).evaluateAll(els => els.map(e => (e as HTMLInputElement).value.length)),
+          sendDisabled: await p.locator(SELECTORS.SEND_BUTTON).isDisabled({ timeout: 1000 }).catch(() => null),
         }))
       }
       // --- Login ---
@@ -217,7 +241,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'gv_check_login': {
         const loggedIn = await checkLoginStatus()
         if (loggedIn) {
-          return textResult('Logged in to Google Voice. Sending remains subject to setup locks; account ownership must be confirmed by the user.')
+          return textResult('Logged in to Google Voice. Use gv_preview_sms to verify the configured account and composer with writes disabled.')
         }
         return textResult(
           'Not logged in. Run gv_login to open a browser window and complete Google login.',

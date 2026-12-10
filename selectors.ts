@@ -20,7 +20,8 @@ export const SELECTORS = {
   MESSAGE_INCOMING: '.incoming',
 
   // Compose / send
-  COMPOSE_INPUT: 'textarea[placeholder="Type a message"], input[placeholder="Type a message"]',
+  COMPOSE_INPUT: 'textarea[placeholder="Type a message"], input[placeholder="Type a message"], textarea[aria-label="Text message"]',
+  RECIPIENT_FIELDS: 'input[placeholder="Type a name or phone number"], input[placeholder="Add recipients"], input[placeholder="Anyone else?"]',
   SEND_BUTTON: 'button[aria-label="Send message"]',
 
   // New conversation

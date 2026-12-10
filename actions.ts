@@ -1,17 +1,29 @@
 import type { Page } from 'playwright'
-import { SafeSender, number, sameText, suggestionNumber, type SendUI } from './safe-send.js'
+import { SafeSender, number, sameText, suggestionNumber, chipNumber, type SendUI } from './safe-send.js'
 import { existsSync, mkdirSync, writeFileSync, unlinkSync, openSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 const stateDir = process.env.GOOGLEVOICE_STATE_DIR ?? join(homedir(), '.local', 'share', 'googlevoice')
 const stopFile = join(stateDir, 'send-stopped')
-const sender = new SafeSender(() => { mkdirSync(stateDir, { recursive: true }); const fd = openSync(stopFile, 'wx'); try { writeFileSync(fd, 'Human review required before another send. Do not automatically retry.\n') } finally { closeSync(fd) } })
+const sender = new SafeSender(sendClickMayHaveOccurred => {
+  mkdirSync(stateDir, { recursive: true })
+  const fd = openSync(stopFile, 'wx')
+  try {
+    writeFileSync(fd, JSON.stringify({
+      version: 1, createdAt: new Date().toISOString(), sendClickMayHaveOccurred,
+      outcome: sendClickMayHaveOccurred ? 'uncertain_or_send_error' : 'aborted_before_send',
+      reviewRequired: true,
+    }) + '\n')
+  } finally { closeSync(fd) }
+})
 export const CHIP_SELECTOR = '[aria-label="Select recipients"] mat-chip-row'
 const REMOVE_CHIP = '[gv-test-id="chip-item-remove"]'
-export const chipNumbers = (p: Page) => p.locator(CHIP_SELECTOR).evaluateAll((chips, removeSelector) => chips.map(chip => {
-  const label = chip.querySelector(removeSelector)?.getAttribute('aria-label') ?? ''
-  return /^Remove (\+?[\d() .-]+)\?$/.exec(label)?.[1]?.trim() ?? ''
-}), REMOVE_CHIP)
+export const chipNumbers = async (p: Page) => {
+  // Browser evaluation returns data only. Imported helpers execute in Node.
+  const labels = await p.locator(CHIP_SELECTOR).evaluateAll((chips, removeSelector) =>
+    chips.map(chip => chip.querySelector(removeSelector)?.getAttribute('aria-label') ?? ''), REMOVE_CHIP)
+  return labels.map(chipNumber)
+}
 
 import { SELECTORS } from './selectors.js'
 import { navigateToMessages, navigateToConversation, VOICE_MESSAGES_URL } from './browser.js'
@@ -120,10 +132,53 @@ export async function sendSms(page: Page, phoneNumber: unknown, text: unknown): 
   number(phoneNumber)
   if (process.env.GOOGLEVOICE_ALLOW_WRITES !== '1' || process.env.GOOGLEVOICE_LIVE_CHIPS_VERIFIED !== '1') throw new Error('Sending disabled: setup and live recipient-chip verification required')
   if (existsSync(stopFile)) throw new Error('Sending stopped: previous attempt requires human review; never automatically retry')
+  const id = await sender.send(createSendUI(page, phoneNumber as string, text as string), phoneNumber, text)
+  unlinkSync(stopFile)
+  return id
+}
+
+export async function previewSms(page: Page, phoneNumber: unknown, text: unknown): Promise<void> {
+  await sender.preview(createSendUI(page, phoneNumber as string, text as string), phoneNumber, text)
+}
+
+export async function checkSendError(page: Page): Promise<void> {
+  const status = await page.locator('gv-message-list, [role="alert"], [role="status"], mat-snack-bar-container, .error').allTextContents()
+  const match = status.join(' ').replace(/\u00a0/g, ' ').match(/Message not delivered\.(?:\s+You[’']ve sent too many messages\.?)?|You[’']ve sent too many messages\.?|not delivered|too many messages|failed to send|unable to send|couldn.t send|could not send|try again/i)
+  if (match) throw new Error('Google Voice reports: ' + match[0])
+}
+
+function verifyComposer({ chipSelector, removeSelector, recipientSelector, composeSelector, sendSelector, expectedPhone, expectedText, submit }: {
+  chipSelector: string; removeSelector: string; recipientSelector: string;
+  composeSelector: string; sendSelector: string; expectedPhone: string; expectedText: string; submit: boolean;
+}) {
+  // This function is serialized into Chrome. Keep all of its dependencies local.
+  const digits = (s: string) => { const d = s.replace(/\D/g, ''); return d.length === 10 ? '1' + d : d }
+  const chips = Array.from(document.querySelectorAll(chipSelector))
+  const extra = Array.from(document.querySelectorAll(recipientSelector)) as HTMLInputElement[]
+  const inputs = document.querySelectorAll(composeSelector)
+  const buttons = document.querySelectorAll(sendSelector)
+  const label = (chips[0]?.querySelector(removeSelector)?.getAttribute('aria-label') ?? '')
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '').replace(/\u00a0/g, ' ')
+  const phone = /^Remove (\+?[\d() .-]+)\?$/.exec(label)?.[1] ?? ''
+  if (chips.length !== 1 || digits(phone) !== expectedPhone || extra.some(i => i.value.trim()) || inputs.length !== 1 ||
+      (inputs[0] as HTMLTextAreaElement).value.replace(/\r\n/g, '\n') !== expectedText.replace(/\r\n/g, '\n') ||
+      buttons.length !== 1 || (buttons[0] as HTMLButtonElement).disabled) {
+    throw new Error('Final recipient/text/button verification failed')
+  }
+  if (submit) (buttons[0] as HTMLButtonElement).click()
+}
+
+export function createSendUI(page: Page, phoneNumber: string, text: string): SendUI {
   const chips = page.locator(CHIP_SELECTOR)
   const composer = page.locator(SELECTORS.COMPOSE_INPUT)
-  const recipient = page.locator(SELECTORS.RECIPIENT_INPUT + ', input[placeholder="Add recipients"]')
+  const recipient = page.locator(SELECTORS.RECIPIENT_FIELDS)
+  const outgoing = page.locator('.message-row.outgoing .subject-content-container.bubble')
   let beforeCount = 0
+  const verify = async (submit: boolean) => page.evaluate(verifyComposer, {
+    chipSelector: CHIP_SELECTOR, removeSelector: REMOVE_CHIP, recipientSelector: SELECTORS.RECIPIENT_FIELDS,
+    composeSelector: SELECTORS.COMPOSE_INPUT, sendSelector: SELECTORS.SEND_BUTTON,
+    expectedPhone: number(phoneNumber), expectedText: text, submit,
+  })
   const ui: SendUI = {
     async snapshot() {
       const inputs = await recipient.all()
@@ -138,48 +193,52 @@ export async function sendSms(page: Page, phoneNumber: unknown, text: unknown): 
       if (suggestionNumber(await suggestion.innerText()) !== number(phone)) throw new Error('Recipient suggestion mismatch')
       await suggestion.click()
       await chips.first().waitFor({ state: 'visible', timeout: 5000 })
+      // The chip can appear before Google finishes populating its number label.
+      await page.waitForFunction(({ chipSelector, removeSelector }) => {
+        const selected = document.querySelectorAll(chipSelector)
+        if (selected.length !== 1) throw new Error('Extra or missing recipient while loading')
+        const label = (selected[0].querySelector(removeSelector)?.getAttribute('aria-label') ?? '')
+          .replace(/[\u202A-\u202E\u2066-\u2069]/g, '').replace(/\u00a0/g, ' ')
+        return /^Remove (\+?[\d() .-]+)\?$/.exec(label)?.[1]?.trim()
+      }, { chipSelector: CHIP_SELECTOR, removeSelector: REMOVE_CHIP }, { timeout: 5000 })
     },
-    async fill(message) { beforeCount = await page.locator(SELECTORS.MESSAGE_BUBBLE).count(); await composer.fill(message) },
-    async error() {
-      const status = await page.locator('gv-message-list, [role="alert"], mat-snack-bar-container, .error').allTextContents()
-      if (/not delivered|too many messages|failed to send|unable to send|couldn.t send|could not send|try again/i.test(status.join(' '))) throw new Error('Google Voice error detected')
-    },
-    async clickOnce() {
-      // DOM click has no retry and no keyboard events. Reassert recipients/text in this same task.
-      await page.evaluate(({ chipSelector, removeSelector, composeSelector, sendSelector, expectedPhone, expectedText }) => {
-        const digits = (s: string) => { const d = s.replace(/\D/g, ''); return d.length === 10 ? '1'+d : d }
-        const c = Array.from(document.querySelectorAll(chipSelector))
-        const extra = Array.from(document.querySelectorAll('input[placeholder="Type a name or phone number"], input[placeholder="Add recipients"]')) as HTMLInputElement[]
-        const inputs = document.querySelectorAll(composeSelector)
-        const buttons = document.querySelectorAll(sendSelector)
-        const label = c[0]?.querySelector(removeSelector)?.getAttribute('aria-label') ?? ''
-        const phone = /^Remove (\+?[\d() .-]+)\?$/.exec(label)?.[1] ?? ''
-        if (c.length !== 1 || digits(phone) !== expectedPhone || extra.some(i => i.value.trim()) || inputs.length !== 1 || (inputs[0] as HTMLTextAreaElement).value.replace(/\r\n/g,'\n') !== expectedText.replace(/\r\n/g,'\n') || buttons.length !== 1 || (buttons[0] as HTMLButtonElement).disabled) throw new Error('Final recipient/text/button verification failed')
-        ;(buttons[0] as HTMLButtonElement).click()
-      }, { chipSelector: CHIP_SELECTOR, removeSelector: REMOVE_CHIP, composeSelector: SELECTORS.COMPOSE_INPUT, sendSelector: SELECTORS.SEND_BUTTON, expectedPhone: number(phoneNumber), expectedText: text as string })
-    },
+    async fill(message) { beforeCount = await outgoing.count(); await composer.fill(message) },
+    async error() { await checkSendError(page) },
+    async verify() { await verify(false) },
+    async clickOnce() { await verify(true) },
     async confirmed(phone, message) {
       const intendedThread = (url: URL) => {
         const id = url.searchParams.get('itemId') ?? ''
         return url.origin === 'https://voice.google.com' && /^t\.\+?\d{10,11}$/.test(id) && number(id.slice(2)) === number(phone)
       }
-      await page.waitForURL(intendedThread, { timeout: 12000 }).catch(() => { throw new Error('Intended one-to-one conversation unconfirmed') })
+      await page.waitForURL(intendedThread, { timeout: 12000 }).catch(async () => {
+        await checkSendError(page)
+        throw new Error('Intended one-to-one conversation unconfirmed')
+      })
       const id = new URL(page.url()).searchParams.get('itemId') || ''
       if (!/^t\.\+?\d+$/.test(id) || number(id.slice(2)) !== number(phone)) throw new Error('Intended one-to-one conversation unconfirmed')
-      const bubble = page.locator(SELECTORS.MESSAGE_BUBBLE).last()
-      if (await page.locator(SELECTORS.MESSAGE_BUBBLE).count() <= beforeCount) throw new Error('No new message appeared after Send')
-      if (await bubble.locator(SELECTORS.MESSAGE_INCOMING).count()) throw new Error('Last message is incoming')
-      if (!sameText(await bubble.locator(SELECTORS.MESSAGE_TEXT).innerText(), message)) throw new Error('Submitted message not visible')
+      await outgoing.nth(beforeCount).waitFor({ state: 'visible', timeout: 12000 }).catch(async () => {
+        await checkSendError(page)
+        throw new Error('No outgoing message appeared after Send')
+      })
+      if (!intendedThread(new URL(page.url()))) throw new Error('Conversation changed after Send')
+      if (!sameText(await outgoing.last().innerText({ timeout: 3000 }), message)) throw new Error('Submitted message not visible')
       if (await composer.inputValue()) throw new Error('Composer did not clear')
       return id
     },
-    async abandon() { if (await composer.count() === 1) await composer.fill(''); await page.goto(VOICE_MESSAGES_URL, { waitUntil: 'load' }) },
+    async abandon() {
+      if (await composer.count() === 1) await composer.fill('')
+      const removals = chips.locator(REMOVE_CHIP)
+      const count = await removals.count()
+      for (let index = 0; index < count; index++) await removals.first().click({ timeout: 5000 })
+      const fields = await recipient.all()
+      for (const field of fields) await field.fill('')
+      await page.goto(VOICE_MESSAGES_URL, { waitUntil: 'load' })
+    },
     async refresh() { await page.goto(VOICE_MESSAGES_URL, { waitUntil: 'load' }) },
     async wait(ms) { await page.waitForTimeout(ms) },
   }
-  const id = await sender.send(ui, phoneNumber, text)
-  unlinkSync(stopFile)
-  return id
+  return ui
 }
 
 export async function replySms(_page: Page, _conversationId: string, _text: string): Promise<void> {
