@@ -2,7 +2,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 import { mkdirSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { execSync, spawn, type ChildProcess } from 'node:child_process'
+import { execSync, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { SELECTORS } from './selectors.js'
 
 const STATE_DIR = process.env.GOOGLEVOICE_STATE_DIR
@@ -13,6 +13,21 @@ export const VOICE_MESSAGES_URL = 'https://voice.google.com/u/0/messages'
 
 // Remote debugging port — used for both login (user connects) and operations (Playwright connects via CDP)
 export const REMOTE_DEBUG_PORT = Number(process.env.GOOGLEVOICE_DEBUG_PORT) || 9222
+
+export const WINDOWS_CHROME_PROCESS_SCRIPT = String.raw`
+$expectedProfile = [IO.Path]::GetFullPath($env:GV_EXPECTED_PROFILE)
+$portPattern = '(?:^|\s)"?--remote-debugging-port="?' + [regex]::Escape($env:GV_EXPECTED_PORT) + '"?(?:\s|$)'
+$chromeRoots = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object {
+  $commandLine = $_.CommandLine
+  $profileMatch = [regex]::Match($commandLine, '(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^\s"]+))(?=\s|$)')
+  $candidateProfile = ($profileMatch.Groups | Select-Object -Skip 1 | Where-Object Success | Select-Object -First 1).Value
+  $commandLine -match $portPattern -and
+    $commandLine -notmatch '(?:^|\s)"?--type=' -and
+    $profileMatch.Success -and
+    [IO.Path]::GetFullPath($candidateProfile) -eq $expectedProfile
+})
+$chromeRoots.Count
+`;
 
 // Find system Chrome/Chromium (avoids Google's Playwright automation detection)
 function findSystemChrome(): string {
@@ -62,10 +77,19 @@ function resetIdleTimer(): void {
 /** Check if system Chrome is already running with our debug port */
 async function isChromeRunning(): Promise<boolean> {
   try {
-    const response = await fetch('http://127.0.0.1:' + REMOTE_DEBUG_PORT + '/json/version', { signal: AbortSignal.timeout(1000) });
-    const data = await response.json() as { webSocketDebuggerUrl?: string };
-    return response.ok && Boolean(data.webSocketDebuggerUrl);
-  } catch { return false; }
+    const response = await fetch('http://127.0.0.1:' + REMOTE_DEBUG_PORT + '/json/version', { signal: AbortSignal.timeout(1000) })
+    const data = await response.json() as { webSocketDebuggerUrl?: string }
+    if (!response.ok || !data.webSocketDebuggerUrl) return false
+  } catch { return false }
+
+  if (process.platform === 'win32') {
+    const count = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', WINDOWS_CHROME_PROCESS_SCRIPT], {
+      encoding: 'utf8', timeout: 5000,
+      env: { ...process.env, GV_EXPECTED_PROFILE: PROFILE_DIR, GV_EXPECTED_PORT: String(REMOTE_DEBUG_PORT) },
+    }).trim())
+    if (count !== 1) throw new Error('Debug port belongs to a different or ambiguous Chrome profile. Check the dedicated profile and port before reconnecting.')
+  }
+  return true
 }
 
 /** Launch system Chrome with Xvfb and remote debugging */
@@ -92,7 +116,7 @@ async function launchChrome(url?: string): Promise<void> {
 
   chromeProcess = spawn(chromePath, args, {
     stdio: 'ignore',
-    windowsHide: true,
+    windowsHide: false,
     detached: true,       // survive MCP server shutdown
     env: { ...process.env },
   })
@@ -112,14 +136,14 @@ async function launchChrome(url?: string): Promise<void> {
 }
 
 /** Connect Playwright to the running system Chrome via CDP */
-async function connectPlaywright(): Promise<Page> {
+async function connectPlaywright(preserveSignIn = false): Promise<Page> {
   if (browser && page && !page.isClosed()) {
     return page
   }
 
   // Disconnect old connection if stale
   if (browser) {
-    try { browser.close() } catch {}
+    try { await browser.close() } catch {}
     browser = null
     page = null
   }
@@ -130,15 +154,19 @@ async function connectPlaywright(): Promise<Page> {
   const ctx = contexts[0]
   if (!ctx) throw new Error('No browser context found')
 
-  // Find an existing Google Voice page, or use the first available page
   const pages = ctx.pages()
-  page = pages.find(p => new URL(p.url()).hostname === 'voice.google.com')
-    ?? pages[0]
+  const hostnameOf = (p: Page) => {
+    try { return new URL(p.url()).hostname } catch { return undefined }
+  }
+  page = pages.find(p => hostnameOf(p) === 'voice.google.com')
+    ?? (preserveSignIn ? pages.find(p => hostnameOf(p) === 'accounts.google.com') : undefined)
+    ?? pages.find(p => !p.url() || p.url() === 'about:blank' || p.url() === 'chrome://newtab/')
     ?? await ctx.newPage()
 
   // If no Voice page was found, navigate to it
-  if (new URL(page.url()).hostname !== 'voice.google.com') {
-    await page.goto(VOICE_MESSAGES_URL, { waitUntil: 'load', timeout: 15000 })
+  const hostname = hostnameOf(page)
+  if (hostname !== 'voice.google.com' && !(preserveSignIn && hostname === 'accounts.google.com')) {
+    await page.goto(VOICE_MESSAGES_URL, { waitUntil: 'domcontentloaded', timeout: 15000 })
   }
 
   return page
@@ -149,8 +177,8 @@ async function connectPlaywright(): Promise<Page> {
  * User connects via SSH tunnel + chrome://inspect to complete Google login.
  */
 export async function launchLoginBrowser(): Promise<string> {
-  await shutdownBrowser()
-  await launchChrome(VOICE_MESSAGES_URL)
+  const loginPage = await getBrowserPage(true)
+  await loginPage.bringToFront()
   return findSystemChrome()
 }
 
@@ -159,6 +187,10 @@ export async function launchLoginBrowser(): Promise<string> {
  * Launches system Chrome if needed, then connects via CDP.
  */
 export async function ensureBrowser(): Promise<Page> {
+  return getBrowserPage(false)
+}
+
+async function getBrowserPage(interactive: boolean): Promise<Page> {
   resetIdleTimer()
 
   if (browser && page && !page.isClosed()) {
@@ -169,8 +201,8 @@ export async function ensureBrowser(): Promise<Page> {
   if (ensureLock) return ensureLock
   ensureLock = (async () => {
     try {
-      await launchChrome()
-      return await connectPlaywright()
+      await launchChrome(interactive ? VOICE_MESSAGES_URL : undefined)
+      return await connectPlaywright(interactive)
     } finally {
       ensureLock = null
     }
@@ -248,7 +280,7 @@ export async function closeBrowser(): Promise<void> {
     idleTimer = null
   }
   if (browser) {
-    try { browser.close() } catch {}
+    try { await browser.close() } catch {}
     browser = null
     page = null
   }
@@ -266,34 +298,16 @@ export async function shutdownBrowser(): Promise<void> {
 // --- Navigation & login check ---
 
 export async function checkLoginStatus(): Promise<boolean> {
-  try {
-    const p = await ensureBrowser()
-    const url = p.url()
-
-    // Only navigate if not already on voice.google.com (avoid reload which destroys DOM)
-    if (new URL(url).hostname !== 'voice.google.com') {
-      await p.goto(VOICE_MESSAGES_URL, { waitUntil: 'load', timeout: 15000 })
-    }
-
-    const currentUrl = p.url()
-    if (currentUrl.includes('accounts.google.com') || currentUrl.includes('signin')) {
-      return false
-    }
-
-    // Check for sidenav — if already loaded, querySelector is instant; otherwise wait
-    const el = await p.$(SELECTORS.LOGGED_IN_INDICATOR)
-    if (el) return true
-
-    // Page may still be loading after navigation — wait for it
-    try {
-      await p.waitForSelector(SELECTORS.LOGGED_IN_INDICATOR, { timeout: 10000 })
-      return true
-    } catch {
-      return false
-    }
-  } catch {
-    return false
+  const p = await ensureBrowser()
+  if (new URL(p.url()).hostname !== 'voice.google.com') {
+    await p.goto(VOICE_MESSAGES_URL, { waitUntil: 'load', timeout: 15000 })
   }
+  if (p.url().includes('accounts.google.com') || p.url().includes('signin')) return false
+  if (await p.$(SELECTORS.LOGGED_IN_INDICATOR)) return true
+  try {
+    await p.waitForSelector(SELECTORS.LOGGED_IN_INDICATOR, { timeout: 10000 })
+    return true
+  } catch { return false }
 }
 
 export async function navigateToMessages(p: Page): Promise<void> {
